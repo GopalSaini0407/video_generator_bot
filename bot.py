@@ -1,7 +1,6 @@
 import os
 from dotenv import load_dotenv
 
-# SABSE PEHLE load_dotenv()
 load_dotenv()
 
 import re
@@ -9,7 +8,9 @@ import json
 import asyncio
 import subprocess
 import shutil
+import threading
 import httpx
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from telegram import Update
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
@@ -183,7 +184,6 @@ async def prepare_preview(update: Update, script: str, params: dict):
     analysis = await analyze_script(script, params["visual_style"], params["doc_type"])
     scenes = analysis["scenes"]
 
-    # FORCE media_type based on Visual Style (override Gemini if needed)
     vs = params["visual_style"].lower().strip()
     if vs == "image only":
         for sc in scenes:
@@ -371,7 +371,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Error: {e}")
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+    def log_message(self, format, *args):
+        pass
+
+
+def run_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
 def main():
+    threading.Thread(target=run_health_server, daemon=True).start()
     app = Application.builder().token(os.getenv("TELEGRAM_BOT_TOKEN")).build()
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Bot chalu hai...")
