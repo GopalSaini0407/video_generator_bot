@@ -1,0 +1,6 @@
+python-telegram-bot>=21.0
+google-genai
+edge-tts
+httpx
+beautifulsoup4
+python-dotenv

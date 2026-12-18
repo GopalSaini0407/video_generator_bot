@@ -1,0 +1,29 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyc
+
+# Virtual environment
+venv/
+.venv/
+
+# Generated videos and audio
+*.mp4
+*.mp3
+*.srt
+
+# Temporary images
+test_image.jpg
+test_video.jpg
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
