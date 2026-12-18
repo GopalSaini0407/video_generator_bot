@@ -1,6 +1,7 @@
 import os
 from dotenv import load_dotenv
 
+# SABSE PEHLE load_dotenv()
 load_dotenv()
 
 import re
@@ -29,7 +30,7 @@ preview_state = {}
 def parse_user_message(text: str):
     lines = text.strip().split("\n")
     script_lines = []
-    params = {"format": "Long Video", "visual_style": "Auto", "voice": DEFAULT_VOICE}
+    params = {"format": "Long Video", "visual_style": "Auto", "voice": DEFAULT_VOICE, "doc_type": "Normal"}
     in_script = False
     for line in lines:
         if line.startswith("Script:"):
@@ -44,6 +45,10 @@ def parse_user_message(text: str):
         elif line.startswith("Voice:"):
             in_script = False
             params["voice"] = line.replace("Voice:", "").strip()
+        elif line.startswith("Type:"):
+            in_script = False
+            val = line.replace("Type:", "").strip()
+            params["doc_type"] = "Documentary" if val.lower().startswith("doc") else "Normal"
         elif in_script:
             script_lines.append(line)
         else:
@@ -51,13 +56,14 @@ def parse_user_message(text: str):
     return "\n".join(script_lines).strip(), params
 
 
-async def analyze_script(script: str, visual_style: str):
+async def analyze_script(script: str, visual_style: str, doc_type: str):
     prompt = f"""You are a stock-footage search expert.
 
 Analyze the narration script (it may be in Hindi, English, or any language).
 Break it into sentence-level scenes.
 
 Visual Style constraint: {visual_style}
+Script Type: {doc_type} (Documentary or Normal)
 
 Rules for media_type:
 - "Auto": choose best among "video", "image", "gif"
@@ -69,12 +75,12 @@ Rules for media_type:
 
 CRITICAL RULES FOR search_query and fallback_query:
 1. ALWAYS write search_query and fallback_query in ENGLISH, even if the script is in Hindi or another language.
-2. Translate the scene's visual meaning into English first, then pick 2 simple concrete nouns.
-3. NO abstract words (no scary, haunted, mysterious, lonely, sad).
-4. NO shot-type words (no close-up, wide, aerial, slow motion).
-5. Format: "<noun1> <noun2>"
-   Good: "wooden door", "old house", "dark hallway", "full moon", "broken mirror"
-6. narration_text must stay in the ORIGINAL script language (do not translate it).
+2. If Script Type is Documentary and the script is about a famous person, ALWAYS put their FULL NAME (English spelling) as the FIRST TWO WORDS of search_query (e.g., "MS Dhoni", "Virat Kohli", "Lionel Messi"). Do NOT add extra words before the name.
+3. Translate the scene's visual meaning into English first, then pick 2 simple concrete nouns.
+4. NO abstract words (no scary, haunted, mysterious, lonely, sad).
+5. NO shot-type words (no close-up, wide, aerial, slow motion).
+6. Format: "<noun1> <noun2>"
+7. narration_text must stay in the ORIGINAL script language (do not translate it).
 
 IMPORTANT: Include ALL sentences from the script. Do not skip any.
 
@@ -101,8 +107,7 @@ Script:
             data = json.loads(response.text)
             if not data.get("scenes"):
                 data["scenes"] = [{
-                    "scene_id": 1,
-                    "narration_text": script,
+                    "scene_id": 1, "narration_text": script,
                     "media_type": "video",
                     "search_query": "nature landscape",
                     "fallback_query": "sky clouds"
@@ -120,7 +125,6 @@ Script:
 
 
 async def _send_preview(update, result, sid, query, actual_type, media_path):
-    """Send preview and return message_id."""
     caption = f"Scene {sid} | {query}\nSource: {result.get('source', 'unknown')}\nType: {actual_type}"
     try:
         if actual_type == "image":
@@ -135,103 +139,121 @@ async def _send_preview(update, result, sid, query, actual_type, media_path):
         return m.message_id
 
 
+async def _delete_messages(update, message_ids):
+    for mid in message_ids:
+        try:
+            await update.message.chat.delete_message(mid)
+        except Exception:
+            pass
+
+
+async def _fetch_media_for_scene(scene, work_dir, exclude_urls, documentary=False):
+    sid = scene["scene_id"]
+    media_type = scene.get("media_type", "video")
+    query = scene.get("search_query", "nature landscape")
+    fallback_query = scene.get("fallback_query", query)
+    raw_video_path = str(work_dir / f"raw_{sid}.mp4")
+    raw_image_path = str(work_dir / f"raw_{sid}.jpg")
+    raw_gif_path = str(work_dir / f"raw_{sid}_gif.mp4")
+    if media_type == "video":
+        result = await fetch_video(query, fallback_query, raw_video_path, exclude_urls=exclude_urls, documentary=documentary)
+    elif media_type == "image":
+        result = await fetch_image(query, raw_image_path, exclude_urls=exclude_urls, documentary=documentary)
+    else:
+        result = await fetch_gif(query, raw_gif_path, exclude_urls=exclude_urls)
+    if not result:
+        fallback_img = str(work_dir / f"fallback_{sid}.jpg")
+        async with httpx.AsyncClient(timeout=30) as cl:
+            rr = await cl.get("https://picsum.photos/1920/1080", follow_redirects=True)
+            with open(fallback_img, "wb") as f:
+                f.write(rr.content)
+        result = {"type": "image", "path": fallback_img, "source": "picsum", "url": "picsum"}
+    media_path = result["path"]
+    actual_type = result.get("type", media_type if media_type != "gif" else "video")
+    if media_type == "image":
+        actual_type = "image"
+    elif media_type == "gif":
+        actual_type = "video"
+    return result, actual_type
+
+
 async def prepare_preview(update: Update, script: str, params: dict):
     chat_id = update.message.chat_id
     msg = await update.message.reply_text("🧠 Analyzing script & detecting mood...")
-
-    analysis = await analyze_script(script, params["visual_style"])
+    analysis = await analyze_script(script, params["visual_style"], params["doc_type"])
     scenes = analysis["scenes"]
+
+    # FORCE media_type based on Visual Style (override Gemini if needed)
+    vs = params["visual_style"].lower().strip()
+    if vs == "image only":
+        for sc in scenes:
+            sc["media_type"] = "image"
+    elif vs == "video only":
+        for sc in scenes:
+            sc["media_type"] = "video"
+    elif vs == "gif only":
+        for sc in scenes:
+            sc["media_type"] = "gif"
+    elif vs == "video + image":
+        for sc in scenes:
+            if sc.get("media_type") not in ("video", "image"):
+                sc["media_type"] = "image"
+    elif vs == "image + gif":
+        for sc in scenes:
+            if sc.get("media_type") not in ("image", "gif"):
+                sc["media_type"] = "image"
+
     print("SCENES COUNT:", len(scenes))
     print("SCENES:", json.dumps(scenes, ensure_ascii=False))
+    print("DOC_TYPE:", params["doc_type"], "| VISUAL_STYLE:", params["visual_style"])
 
     await msg.edit_text("🎙️ Generating voiceover & timestamps...")
-
     work_dir = Path(f"work_{chat_id}")
     if work_dir.exists():
         shutil.rmtree(work_dir)
     work_dir.mkdir(exist_ok=True)
     audio_path = str(work_dir / "voiceover.mp3")
-
     tts_result = await generate_voiceover(script, params["voice"], audio_path)
     timings = await get_segment_timings(tts_result["boundaries"], scenes)
     print("TIMINGS:", timings)
 
     await msg.edit_text("🎬 Fetching stock media for preview...")
-
     width, height = get_resolution(params["format"])
+    is_doc = params["doc_type"] == "Documentary"
     scene_data = []
-    preview_msg_ids = []
+    scene_msg_ids = {}
 
     for i, scene in enumerate(scenes):
         duration = max(timings[i]["duration"], 2.0) if i < len(timings) else 2.5
         sid = scene["scene_id"]
-        raw_video_path = str(work_dir / f"raw_{sid}.mp4")
-        raw_image_path = str(work_dir / f"raw_{sid}.jpg")
-        media_type = scene.get("media_type", "video")
-        query = scene.get("search_query", "nature landscape")
-        fallback_query = scene.get("fallback_query", query)
-
-        print(f"Scene {sid}: type={media_type}, query={query}, dur={duration}")
-
-        result = None
-        if media_type == "video":
-            result = await fetch_video(query, fallback_query, raw_video_path, exclude_urls=set())
-        elif media_type == "image":
-            result = await fetch_image(query, raw_image_path, exclude_urls=set())
-        else:
-            raw_gif_path = str(work_dir / f"raw_{sid}_gif.mp4")
-            result = await fetch_gif(query, raw_gif_path, exclude_urls=set())
-
-        if not result:
-            fallback_img = str(work_dir / f"fallback_{sid}.jpg")
-            async with httpx.AsyncClient(timeout=30) as cl:
-                rr = await cl.get("https://picsum.photos/1920/1080", follow_redirects=True)
-                with open(fallback_img, "wb") as f:
-                    f.write(rr.content)
-            result = {"type": "image", "path": fallback_img, "source": "picsum", "url": "picsum"}
-
+        print(f"Scene {sid}: type={scene.get('media_type')}, query={scene.get('search_query')}, doc={is_doc}")
+        result, actual_type = await _fetch_media_for_scene(scene, work_dir, set(), documentary=is_doc)
         media_path = result["path"]
-        actual_type = result.get("type", media_type if media_type != "gif" else "video")
-        if media_type == "image":
-            actual_type = "image"
-        elif media_type == "gif":
-            actual_type = "video"
-
         used_urls = [result.get("url", "")]
         scene_data.append({
-            "scene_id": sid,
-            "narration_text": scene["narration_text"],
-            "media_type": media_type,
-            "actual_type": actual_type,
-            "query": query,
-            "fallback_query": fallback_query,
+            "scene_id": sid, "narration_text": scene["narration_text"],
+            "media_type": scene.get("media_type", "video"),
+            "actual_type": actual_type, "query": scene.get("search_query", ""),
+            "fallback_query": scene.get("fallback_query", ""),
             "source": result.get("source", "unknown"),
-            "raw_path": media_path,
-            "duration": duration,
-            "used_urls": used_urls,
+            "raw_path": media_path, "duration": duration, "used_urls": used_urls,
         })
-
-        mid = await _send_preview(update, result, sid, query, actual_type, media_path)
-        preview_msg_ids.append(mid)
-
-    preview_state[chat_id] = {
-        "scenes": scene_data,
-        "params": params,
-        "audio_path": audio_path,
-        "srt_path": tts_result["srt_path"],
-        "work_dir": str(work_dir),
-        "width": width,
-        "height": height,
-        "preview_msg_ids": preview_msg_ids,
-    }
+        mid = await _send_preview(update, result, sid, scene.get("search_query", ""), actual_type, media_path)
+        scene_msg_ids[sid] = mid
 
     tip = await update.message.reply_text(
         "👀 Preview bhej diya.\n"
-        "✅ OK → video render\n"
-        "🔄 NEW → naya media fetch\n"
-        "❌ CANCEL → cancel + delete"
+        "✅ OK → final video render\n"
+        "🔄 R<number> → us scene ka naya media (jaise R2, R5)\n"
+        "❌ CANCEL → cancel + delete all"
     )
-    preview_state[chat_id]["preview_msg_ids"].append(tip.message_id)
+
+    preview_state[chat_id] = {
+        "scenes": scene_data, "params": params,
+        "audio_path": audio_path, "srt_path": tts_result["srt_path"],
+        "work_dir": str(work_dir), "width": width, "height": height,
+        "preview_msg_ids": [tip.message_id], "scene_msg_ids": scene_msg_ids,
+    }
 
 
 async def render_from_preview(update: Update):
@@ -240,136 +262,79 @@ async def render_from_preview(update: Update):
     if not state:
         await update.message.reply_text("Koi pending preview nahi hai.")
         return
-
+    all_ids = list(state.get("preview_msg_ids", [])) + list(state.get("scene_msg_ids", {}).values())
+    await _delete_messages(update, all_ids)
     msg = await update.message.reply_text("⚙️ Rendering final video...")
     work_dir = Path(state["work_dir"])
-    width = state["width"]
-    height = state["height"]
+    width, height = state["width"], state["height"]
     scene_paths = []
-
     for sc in state["scenes"]:
         sid = sc["scene_id"]
         scene_path = str(work_dir / f"scene_{sid}.mp4")
         render_scene(sc["raw_path"], sc["actual_type"], sc["duration"], scene_path, width, height)
         if os.path.exists(scene_path):
             scene_paths.append(scene_path)
-
     final_path = str(work_dir / "final.mp4")
     concat_and_mux(scene_paths, state["audio_path"], final_path, srt_path=state["srt_path"])
-
     await msg.edit_text("📤 Uploading video...")
     with open(final_path, "rb") as f:
         await update.message.reply_video(video=f, caption="✅ Video ready!")
-
-    # Delete preview messages
-    for mid in state.get("preview_msg_ids", []):
-        try:
-            await update.message.chat.delete_message(mid)
-        except Exception:
-            pass
-
     preview_state.pop(chat_id, None)
     if work_dir.exists():
         shutil.rmtree(work_dir)
     await msg.delete()
 
 
-async def refetch_preview(update: Update):
+async def reject_scene(update: Update, sid: int):
     chat_id = update.message.chat_id
     state = preview_state.get(chat_id)
     if not state:
         await update.message.reply_text("Koi pending preview nahi hai.")
         return
-
-    work_dir = Path(state["work_dir"])
-
-    # Delete old preview messages
-    for mid in state.get("preview_msg_ids", []):
+    target = None
+    for sc in state["scenes"]:
+        if sc["scene_id"] == sid:
+            target = sc
+            break
+    if not target:
+        await update.message.reply_text(f"Scene {sid} nahi mila.")
+        return
+    old_mid = state["scene_msg_ids"].get(sid)
+    if old_mid:
+        await _delete_messages(update, [old_mid])
+    if os.path.exists(target["raw_path"]):
         try:
-            await update.message.chat.delete_message(mid)
+            os.remove(target["raw_path"])
         except Exception:
             pass
-
-    await update.message.reply_text("🔄 Naya media fetch kar raha hoon...")
-
-    new_scene_data = []
-    new_preview_msg_ids = []
-
-    for sc in state["scenes"]:
-        sid = sc["scene_id"]
-        media_type = sc["media_type"]
-        query = sc["query"]
-        fallback_query = sc.get("fallback_query", query)
-        duration = sc["duration"]
-        raw_video_path = str(work_dir / f"raw_{sid}.mp4")
-        raw_image_path = str(work_dir / f"raw_{sid}.jpg")
-
-        if os.path.exists(sc["raw_path"]):
-            try:
-                os.remove(sc["raw_path"])
-            except Exception:
-                pass
-
-        # exclude old urls
-        exclude = set(sc.get("used_urls", []))
-        result = None
-        if media_type == "video":
-            result = await fetch_video(query, fallback_query, raw_video_path, exclude_urls=exclude)
-        elif media_type == "image":
-            result = await fetch_image(query, raw_image_path, exclude_urls=exclude)
-        else:
-            raw_gif_path = str(work_dir / f"raw_{sid}_gif.mp4")
-            result = await fetch_gif(query, raw_gif_path, exclude_urls=exclude)
-
-        if not result:
-            fallback_img = str(work_dir / f"fallback_{sid}.jpg")
-            async with httpx.AsyncClient(timeout=30) as cl:
-                rr = await cl.get("https://picsum.photos/1920/1080", follow_redirects=True)
-                with open(fallback_img, "wb") as f:
-                    f.write(rr.content)
-            result = {"type": "image", "path": fallback_img, "source": "picsum", "url": "picsum"}
-
-        media_path = result["path"]
-        actual_type = result.get("type", media_type if media_type != "gif" else "video")
-        if media_type == "image":
-            actual_type = "image"
-        elif media_type == "gif":
-            actual_type = "video"
-
-        used_urls = sc.get("used_urls", []) + [result.get("url", "")]
-        new_scene_data.append({
-            "scene_id": sid,
-            "narration_text": sc["narration_text"],
-            "media_type": media_type,
-            "actual_type": actual_type,
-            "query": query,
-            "fallback_query": fallback_query,
-            "source": result.get("source", "unknown"),
-            "raw_path": media_path,
-            "duration": duration,
-            "used_urls": used_urls,
-        })
-
-        mid = await _send_preview(update, result, sid, query, actual_type, media_path)
-        new_preview_msg_ids.append(mid)
-
-    tip = await update.message.reply_text("👀 Naya preview bhej diya. OK / NEW / CANCEL bhejo.")
-    new_preview_msg_ids.append(tip.message_id)
-
-    state["scenes"] = new_scene_data
-    state["preview_msg_ids"] = new_preview_msg_ids
+    work_dir = Path(state["work_dir"])
+    exclude = set(target.get("used_urls", []))
+    query = target.get("query", "")
+    fallback_query = target.get("fallback_query", query)
+    media_type = target.get("media_type", "video")
+    is_doc = state["params"]["doc_type"] == "Documentary"
+    scene_spec = {
+        "scene_id": sid, "narration_text": target["narration_text"],
+        "media_type": media_type, "search_query": query, "fallback_query": fallback_query,
+    }
+    result, actual_type = await _fetch_media_for_scene(scene_spec, work_dir, exclude, documentary=is_doc)
+    media_path = result["path"]
+    target["raw_path"] = media_path
+    target["actual_type"] = actual_type
+    target["source"] = result.get("source", "unknown")
+    target["used_urls"] = target.get("used_urls", []) + [result.get("url", "")]
+    new_mid = await _send_preview(update, result, sid, query, actual_type, media_path)
+    state["scene_msg_ids"][sid] = new_mid
     preview_state[chat_id] = state
+    await update.message.reply_text(f"🔄 Scene {sid} ka naya preview bhej diya.")
 
 
 async def cancel_preview(update: Update):
     chat_id = update.message.chat_id
     state = preview_state.pop(chat_id, None)
     if state:
-        for mid in state.get("preview_msg_ids", []):
-            try:
-                await update.message.chat.delete_message(mid)
-            except Exception:
-                pass
+        all_ids = list(state.get("preview_msg_ids", [])) + list(state.get("scene_msg_ids", {}).values())
+        await _delete_messages(update, all_ids)
         work_dir = Path(state["work_dir"])
         if work_dir.exists():
             shutil.rmtree(work_dir)
@@ -379,22 +344,23 @@ async def cancel_preview(update: Update):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.message.chat_id
     text = update.message.text.strip()
-
     if chat_id in preview_state:
         upper = text.upper()
         if upper == "OK":
             await render_from_preview(update)
             return
-        elif upper == "NEW":
-            await refetch_preview(update)
-            return
         elif upper == "CANCEL":
             await cancel_preview(update)
             return
-        else:
-            await update.message.reply_text("Preview pending hai. OK / NEW / CANCEL bhejo.")
+        elif upper.startswith("R") and upper[1:].isdigit():
+            sid = int(upper[1:])
+            await reject_scene(update, sid)
             return
-
+        else:
+            await update.message.reply_text(
+                "Preview pending hai.\nOK → render\nR<number> → us scene ka naya media (jaise R2, R5)\nCANCEL → cancel"
+            )
+            return
     script, params = parse_user_message(text)
     if not script:
         await update.message.reply_text("Script khali hai. Format: Script: ...")
